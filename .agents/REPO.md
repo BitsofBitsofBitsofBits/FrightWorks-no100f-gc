@@ -322,6 +322,7 @@ To build old source there, set only the paths that differ with `git restore --so
   F3 recordings don't show interpolated frames.
 - Frame interpolation only runs at 60 fps: with `[video] fps60` off the game treats `frame_interpolation_fps` as 0 whatever the file says (`RuntimeConfigFile::FrameInterpolationFps`), and the launcher and F10 show the row as Off and locked.
   `vi.cpp` would count every frame's 2-retrace wait as late, so it would do nothing. Motion blur doesn't depend on it. Changing the launcher's Frame rate saves it as 0.
+- Frame interpolation never runs faster than the window's display refreshes: Aurora keeps the configured rate and uses the highest of 120/180/240 the display can show, or none below 120 Hz (`set_frame_interpolation_display_refresh`, fed by `window.cpp` at start, on display and mode changes; exclusive fullscreen counts the fastest mode at the desktop resolution). At 180 on a 144 Hz display about one image in four never reached the screen, unevenly, and Scooby's walk hitched. `Config.toml` keeps what the player chose; F10's row says when the display caps it, and the log says `Frame interpolation at N fps instead of M`. `aurora_get_frame_interpolation_fps` returns the rate in use.
 - A frame split by a full staging buffer can't be replayed, so interpolation shows no motion for it.
   The storage staging buffer is 32 MB because each indexed draw re-uploads its arrays from index 0 (the hubs need over 16 MB a frame).
   `NO100F_PASS_LOG=1` logs what forced a split.

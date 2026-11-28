@@ -764,9 +764,44 @@ float snapshot_match_distance_squared(const FrameTransformEntry& previousEntry,
   return static_cast<float>(distance / static_cast<double>(matchedMatrices));
 }
 
-void set_frame_interpolation_fps(uint32_t targetFps) noexcept {
-  if (targetFps != 120 && targetFps != 180 && targetFps != 240) {
-    targetFps = 0;
+namespace {
+// The configured target and the display's refresh rate; the rate in use follows from both
+// (apply_frame_interpolation_fps). Set from the settings and from window events, on different threads.
+std::mutex s_interpolationRateMutex;
+uint32_t s_requestedInterpolationFps = 0;
+float s_displayRefreshHz = 0.0f;
+} // namespace
+
+uint32_t interpolation_cap_for_refresh(float refreshHz) noexcept {
+  if (!std::isfinite(refreshHz) || refreshHz <= 0.0f) {
+    return 0;
+  }
+  // 2 Hz of slack: 119.88 Hz counts as 120, 143.9 Hz stays below 180.
+  return static_cast<uint32_t>((refreshHz + 2.0f) / 60.0f) * 60u;
+}
+
+namespace {
+uint32_t capped_interpolation_fps(uint32_t requested, float refreshHz) noexcept {
+  const uint32_t cap = interpolation_cap_for_refresh(refreshHz);
+  if (cap == 0 || requested <= cap) {
+    return requested;
+  }
+  return cap >= 120 ? std::min(cap, 240u) : 0u;
+}
+
+// Caller holds s_interpolationRateMutex. Resets the slot controller only when the rate in use changes, or when
+// `always` (an explicit setting change, which always started afresh).
+void apply_frame_interpolation_fps(bool always) noexcept {
+  const uint32_t targetFps = capped_interpolation_fps(s_requestedInterpolationFps, s_displayRefreshHz);
+  const uint32_t previous = detail::g_frameInterpolationFps.load(std::memory_order_acquire);
+  if (!always && targetFps == previous) {
+    return;
+  }
+  if (targetFps != s_requestedInterpolationFps) {
+    Log.info("Frame interpolation at {} fps instead of {}: the display refreshes at {:.2f} Hz", targetFps,
+             s_requestedInterpolationFps, s_displayRefreshHz);
+  } else if (!always) {
+    Log.info("Frame interpolation back at {} fps: the display refreshes at {:.2f} Hz", targetFps, s_displayRefreshHz);
   }
   detail::g_frameInterpolationFps.store(targetFps, std::memory_order_release);
   // Start at the configured quality; the controller only ever backs off from here.
@@ -781,6 +816,30 @@ void set_frame_interpolation_fps(uint32_t targetFps) noexcept {
   s_diagFramesReplayUnsafe.store(0, std::memory_order_relaxed);
   s_diagSlotReductions.store(0, std::memory_order_relaxed);
   s_diagLateSealDrops.store(0, std::memory_order_relaxed);
+}
+} // namespace
+
+void set_frame_interpolation_fps(uint32_t targetFps) noexcept {
+  if (targetFps != 120 && targetFps != 180 && targetFps != 240) {
+    targetFps = 0;
+  }
+  std::lock_guard lock{s_interpolationRateMutex};
+  s_requestedInterpolationFps = targetFps;
+  apply_frame_interpolation_fps(true);
+}
+
+void set_frame_interpolation_display_refresh(float refreshHz) noexcept {
+  if (!std::isfinite(refreshHz) || refreshHz < 0.0f) {
+    refreshHz = 0.0f;
+  }
+  std::lock_guard lock{s_interpolationRateMutex};
+  s_displayRefreshHz = refreshHz;
+  apply_frame_interpolation_fps(false);
+}
+
+float frame_interpolation_display_refresh() noexcept {
+  std::lock_guard lock{s_interpolationRateMutex};
+  return s_displayRefreshHz;
 }
 
 void report_producer_paced(bool paced) noexcept {
