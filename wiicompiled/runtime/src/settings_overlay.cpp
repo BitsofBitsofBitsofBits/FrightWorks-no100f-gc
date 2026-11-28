@@ -1467,8 +1467,27 @@ void DrawVideoSettings() {
         }
     }
     ImGui::EndDisabled();
+    // Aurora caps the rate at what the window's display can show (aurora_get_frame_interpolation_display_hz).
+    const uint32_t requestedInterpolationFps =
+        kFrameInterpolationTargetFps[static_cast<size_t>(g_frameInterpolationMode)];
+    const uint32_t interpolationFpsInUse = aurora_get_frame_interpolation_fps();
+    char interpolationCapText[160] = {};
+    if (!frameInterpolationLocked && interpolationFpsInUse < requestedInterpolationFps) {
+        const float displayHz = aurora_get_frame_interpolation_display_hz();
+        if (interpolationFpsInUse == 0) {
+            std::snprintf(interpolationCapText, sizeof(interpolationCapText),
+                          "Your display refreshes at %.0f Hz, too slow to show the extra frames, so this stays off.",
+                          displayHz);
+        } else {
+            std::snprintf(interpolationCapText, sizeof(interpolationCapText),
+                          "Your display refreshes at %.0f Hz, so this runs at %u FPS: it can't show more.", displayHz,
+                          interpolationFpsInUse);
+        }
+    }
     MenuRows::Describe(frameInterpolationLocked
                            ? "Only works at 60 fps, so it stays off at 30 fps. The launcher sets the frame rate."
+                       : interpolationCapText[0] != '\0'
+                           ? interpolationCapText
                            : "Draws extra frames between the game's own for smoother motion.");
     // A strength set by hand in Config.toml that is none of the levels shows as its percentage.
     const auto levelChoice = [](const char* label, int percent, const auto& levels, const char* description, auto apply) {
