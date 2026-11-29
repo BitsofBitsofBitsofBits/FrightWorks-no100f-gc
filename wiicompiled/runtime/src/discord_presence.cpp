@@ -195,12 +195,13 @@ private:
                         wakeAt = *lastSend_ + kMinSendInterval;
                     }
                     lock.unlock();
+                    closedByDiscord_ = false;
                     bool ok = wasConnected ? DrainIncoming() : Handshake(clientId);
                     if (ok && !payload.empty()) {
                         ok = WriteFrame(kFrameOpcode, payload);
                     }
                     if (!ok) {
-                        if (wasConnected) {
+                        if (wasConnected && !closedByDiscord_) {
                             RT_LOG(RT_TAG_RUNTIME) << "Discord Rich Presence: lost the Discord app" << std::endl;
                         }
                         RecordFailedConnection();
@@ -229,7 +230,7 @@ private:
         }
         const std::string handshake = "{\"v\":1,\"client_id\":\"" + clientId + "\"}";
         const bool ok = WriteFrame(kHandshakeOpcode, handshake) && ReadReady();
-        if (!ok && !stop_ && handshakeFailuresLogged_++ < 5) {
+        if (!ok && !stop_ && !closedByDiscord_ && handshakeFailuresLogged_++ < 5) {
             RT_LOG(RT_TAG_RUNTIME) << "Discord Rich Presence: handshake failed" << std::endl;
         }
         return ok;
@@ -527,13 +528,28 @@ private:
         for (;;) {
             const auto result = Ipc::TakeFrame(answers_, frame);
             if (result == Ipc::DecodeResult::Incomplete) return true;
-            if (result == Ipc::DecodeResult::Invalid || frame.opcode == Ipc::kClose) return false;
+            if (result == Ipc::DecodeResult::Invalid) return false;
+            if (frame.opcode == Ipc::kClose) {
+                ReportClose(frame.payload);
+                return false;
+            }
             if (frame.opcode == Ipc::kPing && !WriteFrame(Ipc::kPong, frame.payload)) return false;
             if (frame.opcode == Ipc::kFrame && Ipc::HasEvent(frame.payload, "ERROR") && refusalsLogged_ < 5) {
                 ++refusalsLogged_;
                 RT_LOG(RT_TAG_RUNTIME) << "Discord Rich Presence: Discord refused the status: "
                                        << frame.payload.substr(0, 300) << std::endl;
             }
+        }
+    }
+
+    // Discord closes the connection with its reason ({"code":4000,"message":"Invalid Client ID"}): log the first
+    // few instead of "lost the Discord app" or "handshake failed", which would hide it.
+    void ReportClose(std::string_view payload) {
+        closedByDiscord_ = true;
+        if (closesLogged_ < 5) {
+            ++closesLogged_;
+            RT_LOG(RT_TAG_RUNTIME) << "Discord Rich Presence: Discord closed the connection: "
+                                   << payload.substr(0, 300) << std::endl;
         }
     }
 
@@ -548,7 +564,7 @@ private:
             opcode |= static_cast<uint32_t>(header[i]) << (i * 8);
             size |= static_cast<uint32_t>(header[4 + i]) << (i * 8);
         }
-        if (opcode != kFrameOpcode || size > 1024 * 1024) {
+        if ((opcode != kFrameOpcode && opcode != Ipc::kClose) || size > Ipc::kMaxPayload) {
             return false;
         }
         std::vector<uint8_t> payload(size);
@@ -556,6 +572,10 @@ private:
             return false;
         }
         const std::string_view json(reinterpret_cast<const char*>(payload.data()), payload.size());
+        if (opcode == Ipc::kClose) {
+            ReportClose(json);
+            return false;
+        }
         return Ipc::HasEvent(json, "READY");
     }
 
@@ -578,9 +598,11 @@ private:
     // The worker's alone.
     bool connected_ = false;
     std::optional<std::chrono::steady_clock::time_point> lastFailedConnectionAttempt_;
-    std::string answers_;      // Discord's answers not yet read to a frame's end (ReportRefusals)
+    std::string answers_;      // Discord's answers not yet read to a frame's end (ProcessIncoming)
     int refusalsLogged_ = 0;
     int handshakeFailuresLogged_ = 0;
+    int closesLogged_ = 0;
+    bool closedByDiscord_ = false;  // this attempt ended with Discord's CLOSE frame (ReportClose logged it)
 };
 
 Client g_client;
