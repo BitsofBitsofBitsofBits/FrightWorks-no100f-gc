@@ -1,11 +1,13 @@
 #include "discord_presence.h"
 
 #include "discord_activity_json.h"
+#include "discord_ipc.h"
 
 #include "runtime_log.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cctype>
@@ -27,6 +29,8 @@
 #endif
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -69,6 +73,9 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             basicClientId_ = IsClientId(clientId) ? clientId : std::string{};
+            if (!clientId.empty() && basicClientId_.empty()) {
+                RT_LOG(RT_TAG_RUNTIME) << "Discord Rich Presence: invalid application ID" << std::endl;
+            }
             basicActivity_ = {};
             basicActivity_.largeImageText = title;
             basicActivity_.startTimestamp = sessionStart_ = UnixSeconds();
@@ -169,6 +176,7 @@ private:
                 reconnect_ = false;
                 Close();
                 dirty_ = true;
+                lastFailedConnectionAttempt_.reset();
             }
             const std::string clientId = customClient_ ? clientId_ : basicClientId_;
             const auto now = std::chrono::steady_clock::now();
@@ -220,7 +228,11 @@ private:
             return false;
         }
         const std::string handshake = "{\"v\":1,\"client_id\":\"" + clientId + "\"}";
-        return WriteFrame(kHandshakeOpcode, handshake) && ReadReady();
+        const bool ok = WriteFrame(kHandshakeOpcode, handshake) && ReadReady();
+        if (!ok && !stop_ && handshakeFailuresLogged_++ < 5) {
+            RT_LOG(RT_TAG_RUNTIME) << "Discord Rich Presence: handshake failed" << std::endl;
+        }
+        return ok;
     }
 
     bool WriteFrame(uint32_t opcode, std::string_view payload) {
@@ -249,11 +261,22 @@ private:
             return true;
         }
         for (unsigned int index = 0; index < 10; ++index) {
+#if defined(DISCORD_IPC_TEST_PIPE)
+            if (index != 0) break;
+            const std::string name = "\\\\.\\pipe\\frightworks-discord-ipc-test-" +
+                                     std::to_string(::GetCurrentProcessId());
+#else
             const std::string name = "\\\\.\\pipe\\discord-ipc-" + std::to_string(index);
-            handle_ = ::CreateFileA(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+#endif
+            handle_ = ::CreateFileA(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                    FILE_FLAG_OVERLAPPED, nullptr);
             if (handle_ != INVALID_HANDLE_VALUE) {
                 DWORD mode = PIPE_READMODE_BYTE;
-                ::SetNamedPipeHandleState(handle_, &mode, nullptr, nullptr);
+                if (!::SetNamedPipeHandleState(handle_, &mode, nullptr, nullptr)) {
+                    ::CloseHandle(handle_);
+                    handle_ = INVALID_HANDLE_VALUE;
+                    continue;
+                }
                 connected_ = true;
                 lastFailedConnectionAttempt_.reset();
                 return true;
@@ -262,10 +285,30 @@ private:
         return false;
     }
 
+    bool Transfer(bool write, void* data, DWORD size, DWORD& transferred) {
+        OVERLAPPED operation{};
+        operation.hEvent = ::CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        if (!operation.hEvent) return false;
+        const BOOL started = write ? ::WriteFile(handle_, data, size, &transferred, &operation)
+                                   : ::ReadFile(handle_, data, size, &transferred, &operation);
+        bool ok = started != FALSE;
+        if (!ok && ::GetLastError() == ERROR_IO_PENDING) {
+            if (::WaitForSingleObject(operation.hEvent, 1000) == WAIT_OBJECT_0) {
+                ok = ::GetOverlappedResult(handle_, &operation, &transferred, FALSE) != FALSE;
+            } else {
+                ::CancelIoEx(handle_, &operation);
+                ::GetOverlappedResult(handle_, &operation, &transferred, TRUE);
+            }
+        }
+        ::CloseHandle(operation.hEvent);
+        return ok;
+    }
+
     bool WriteAll(const uint8_t* data, size_t size) {
         while (size != 0) {
+            if (stop_) return false;
             DWORD written = 0;
-            if (!::WriteFile(handle_, data, static_cast<DWORD>(size), &written, nullptr) || written == 0) {
+            if (!Transfer(true, const_cast<uint8_t*>(data), static_cast<DWORD>(size), written) || written == 0) {
                 return false;
             }
             data += written;
@@ -277,6 +320,7 @@ private:
     bool ReadAll(uint8_t* data, size_t size) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         while (size != 0) {
+            if (stop_) return false;
             if (std::chrono::steady_clock::now() >= deadline) {
                 return false;
             }
@@ -290,7 +334,7 @@ private:
             }
             DWORD read = 0;
             const DWORD requested = static_cast<DWORD>(std::min<size_t>(size, available));
-            if (!::ReadFile(handle_, data, requested, &read, nullptr) || read == 0) {
+            if (!Transfer(false, data, requested, read) || read == 0) {
                 return false;
             }
             data += read;
@@ -303,6 +347,7 @@ private:
     bool DrainIncoming() {
         std::array<uint8_t, 4096> buffer{};
         for (;;) {
+            if (stop_) return false;
             DWORD available = 0;
             if (!::PeekNamedPipe(handle_, nullptr, 0, nullptr, &available, nullptr)) {
                 return false;
@@ -312,10 +357,10 @@ private:
             }
             DWORD read = 0;
             const DWORD requested = static_cast<DWORD>(std::min<size_t>(buffer.size(), available));
-            if (!::ReadFile(handle_, buffer.data(), requested, &read, nullptr) || read == 0) {
+            if (!Transfer(false, buffer.data(), requested, read) || read == 0) {
                 return false;
             }
-            ReportRefusals(buffer.data(), read);
+            if (!ProcessIncoming(buffer.data(), read)) return false;
         }
     }
 
@@ -353,6 +398,7 @@ private:
         const size_t rootCount = roots.size();
         for (size_t rootIndex = 0; rootIndex < rootCount; ++rootIndex) {
             for (unsigned int index = 0; index < 10; ++index) {
+                if (stop_) return false;
                 const std::string path = roots[rootIndex] + "/discord-ipc-" + std::to_string(index);
                 if (path.size() >= sizeof(sockaddr_un::sun_path)) {
                     continue;
@@ -364,10 +410,35 @@ private:
                 sockaddr_un address{};
                 address.sun_family = AF_UNIX;
                 std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
-                if (::connect(socketFd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0) {
+                const int flags = ::fcntl(socketFd, F_GETFL, 0);
+                if (flags < 0 || ::fcntl(socketFd, F_SETFL, flags | O_NONBLOCK) < 0) {
+                    ::close(socketFd);
+                    continue;
+                }
+                int result = ::connect(socketFd, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+                if (result < 0 && errno == EINPROGRESS) {
+                    pollfd pending{socketFd, POLLOUT, 0};
+                    result = ::poll(&pending, 1, 1000);
+                    int error = 0;
+                    socklen_t errorSize = sizeof(error);
+                    result = result > 0 && ::getsockopt(socketFd, SOL_SOCKET, SO_ERROR, &error, &errorSize) == 0 &&
+                                     error == 0 ? 0 : -1;
+                }
+                if (result == 0 && ::fcntl(socketFd, F_SETFL, flags) == 0) {
                     timeval timeout{};
                     timeout.tv_sec = 1;
-                    ::setsockopt(socketFd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+                    if (::setsockopt(socketFd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+                        ::setsockopt(socketFd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
+                        ::close(socketFd);
+                        continue;
+                    }
+#if defined(SO_NOSIGPIPE)
+                    int noSigPipe = 1;
+                    if (::setsockopt(socketFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe)) != 0) {
+                        ::close(socketFd);
+                        continue;
+                    }
+#endif
                     fd_ = socketFd;
                     connected_ = true;
                     lastFailedConnectionAttempt_.reset();
@@ -381,7 +452,15 @@ private:
 
     bool WriteAll(const uint8_t* data, size_t size) {
         while (size != 0) {
-            const ssize_t written = ::send(fd_, data, size, MSG_NOSIGNAL);
+            if (stop_) return false;
+            const ssize_t written = ::send(fd_, data, size,
+#if defined(MSG_NOSIGNAL)
+                                           MSG_NOSIGNAL
+#else
+                                           0
+#endif
+            );
+            if (written < 0 && errno == EINTR) continue;
             if (written <= 0) {
                 return false;
             }
@@ -392,8 +471,18 @@ private:
     }
 
     bool ReadAll(uint8_t* data, size_t size) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         while (size != 0) {
+            if (stop_) return false;
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (remaining <= 0) return false;
+            pollfd pending{fd_, POLLIN, 0};
+            const int ready = ::poll(&pending, 1, static_cast<int>(remaining));
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready <= 0) return false;
             const ssize_t read = ::recv(fd_, data, size, 0);
+            if (read < 0 && errno == EINTR) continue;
             if (read <= 0) {
                 return false;
             }
@@ -407,11 +496,13 @@ private:
     bool DrainIncoming() {
         std::array<uint8_t, 4096> buffer{};
         for (;;) {
+            if (stop_) return false;
             const ssize_t read = ::recv(fd_, buffer.data(), buffer.size(), MSG_DONTWAIT);
             if (read > 0) {
-                ReportRefusals(buffer.data(), static_cast<size_t>(read));
+                if (!ProcessIncoming(buffer.data(), static_cast<size_t>(read))) return false;
                 continue;
             }
+            if (read < 0 && errno == EINTR) continue;
             return read < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
         }
     }
@@ -430,27 +521,19 @@ private:
 
     // Discord answers a refused SET_ACTIVITY with an ERROR event and the reason ("state" length must be at least 2
     // characters long): log the first few, which would otherwise leave the status silently unchanged.
-    void ReportRefusals(const uint8_t* data, size_t size) {
+    bool ProcessIncoming(const uint8_t* data, size_t size) {
         answers_.append(reinterpret_cast<const char*>(data), size);
-        while (answers_.size() >= 8) {
-            uint32_t length = 0;
-            for (size_t i = 0; i < 4; ++i) {
-                length |= static_cast<uint32_t>(static_cast<uint8_t>(answers_[4 + i])) << (i * 8);
-            }
-            if (length > 1024 * 1024) {
-                answers_.clear();  // not a frame boundary: drop it and keep draining
-                return;
-            }
-            if (answers_.size() < 8 + size_t(length)) {
-                return;
-            }
-            const std::string_view json(answers_.data() + 8, length);
-            if (json.find("\"evt\":\"ERROR\"") != std::string_view::npos && refusalsLogged_ < 5) {
+        Ipc::Frame frame;
+        for (;;) {
+            const auto result = Ipc::TakeFrame(answers_, frame);
+            if (result == Ipc::DecodeResult::Incomplete) return true;
+            if (result == Ipc::DecodeResult::Invalid || frame.opcode == Ipc::kClose) return false;
+            if (frame.opcode == Ipc::kPing && !WriteFrame(Ipc::kPong, frame.payload)) return false;
+            if (frame.opcode == Ipc::kFrame && Ipc::HasEvent(frame.payload, "ERROR") && refusalsLogged_ < 5) {
                 ++refusalsLogged_;
                 RT_LOG(RT_TAG_RUNTIME) << "Discord Rich Presence: Discord refused the status: "
-                                       << json.substr(0, 300) << std::endl;
+                                       << frame.payload.substr(0, 300) << std::endl;
             }
-            answers_.erase(0, 8 + size_t(length));
         }
     }
 
@@ -473,14 +556,14 @@ private:
             return false;
         }
         const std::string_view json(reinterpret_cast<const char*>(payload.data()), payload.size());
-        return json.find("\"evt\":\"READY\"") != std::string_view::npos;
+        return Ipc::HasEvent(json, "READY");
     }
 
     // Shared with the callers, under mutex_.
     std::mutex mutex_;
     std::condition_variable wake_;
     std::thread worker_;
-    bool stop_ = false;
+    std::atomic<bool> stop_{false};
     bool notified_ = false;
     bool reconnect_ = false;
     bool dirty_ = false;
@@ -497,6 +580,7 @@ private:
     std::optional<std::chrono::steady_clock::time_point> lastFailedConnectionAttempt_;
     std::string answers_;      // Discord's answers not yet read to a frame's end (ReportRefusals)
     int refusalsLogged_ = 0;
+    int handshakeFailuresLogged_ = 0;
 };
 
 Client g_client;
