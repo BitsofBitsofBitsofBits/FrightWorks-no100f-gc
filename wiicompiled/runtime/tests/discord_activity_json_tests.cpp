@@ -1,4 +1,5 @@
 #include "discord_activity_json.h"
+#include "discord_ipc.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -85,6 +86,22 @@ int main() {
         Expect(ActivityJson::Build(defaults, 42), kHead + "\"details\":\"In the main menu\"," + kTail, "defaults");
 
         Expect(ActivityJson::Escape("a\"b\\c\nd\x01"), "a\\\"b\\\\c\\nd\\u0001", "escaping");
+
+        Ipc::Frame frame;
+        std::string bytes("\x03\0\0\0\x02\0\0\0", 8);
+        bytes += "hi";
+        bytes += std::string("\x02\0\0\0\0\0\0\0", 8);
+        std::string partial = bytes.substr(0, 9);
+        Require(Ipc::TakeFrame(partial, frame) == Ipc::DecodeResult::Incomplete, "fragmented frame");
+        partial += bytes.substr(9);
+        Require(Ipc::TakeFrame(partial, frame) == Ipc::DecodeResult::Complete &&
+                frame.opcode == Ipc::kPing && frame.payload == "hi", "ping frame");
+        Require(Ipc::TakeFrame(partial, frame) == Ipc::DecodeResult::Complete &&
+                frame.opcode == Ipc::kClose && partial.empty(), "coalesced close frame");
+        std::string oversized("\x01\0\0\0\x01\0\x10\0", 8);
+        Require(Ipc::TakeFrame(oversized, frame) == Ipc::DecodeResult::Invalid, "oversized frame");
+        Require(Ipc::HasEvent("{\"evt\" : \"READY\"}", "READY"), "whitespace in ready event");
+        Require(!Ipc::HasEvent("{\"evt\":\"READYING\"}", "READY"), "event must match completely");
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';
         return 1;

@@ -87,6 +87,9 @@ get the game (Discord doesn't show you your own buttons), and clicking either pi
 the Flatpak and Snap builds of Discord work too. The launcher and the game only talk to the Discord app on your PC. Discord's **User
 Settings > Activity Privacy** decides who sees it; **Settings > Game > Show in my Discord status** in the launcher
 switches it off (`[discord] enabled = false` in `UserData\Config.toml`).
+The game uses the existing FrightWorks Discord application by default. An optional `[discord] client_id` overrides
+the game's application ID; custom IDs need their own Discord application and matching art assets. The launcher
+continues to use the FrightWorks application. If Discord isn't running, presence retries in the background.
 Discord doesn't know FrightWorks as a game yet, so it doesn't offer to stream it by itself: to get that, add
 **FrightWorks-No100F-Game** in Discord's **User Settings > Registered Games** while it's running.
 

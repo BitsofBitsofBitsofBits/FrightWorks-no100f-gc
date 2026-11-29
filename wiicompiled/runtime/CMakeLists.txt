@@ -537,6 +537,16 @@ add_executable(discord_activity_json_tests "${CMAKE_CURRENT_LIST_DIR}/tests/disc
 target_include_directories(discord_activity_json_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/include")
 target_compile_features(discord_activity_json_tests PRIVATE cxx_std_17)
 add_test(NAME discord_activity_json_tests COMMAND discord_activity_json_tests)
+if(WIN32)
+    add_executable(discord_presence_ipc_tests
+        "${CMAKE_CURRENT_LIST_DIR}/tests/discord_presence_ipc_tests.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/discord_presence.cpp")
+    target_include_directories(discord_presence_ipc_tests PRIVATE
+        "${CMAKE_CURRENT_LIST_DIR}/tests/discord_test_support" "${CMAKE_CURRENT_LIST_DIR}/include")
+    target_compile_features(discord_presence_ipc_tests PRIVATE cxx_std_17)
+    target_compile_definitions(discord_presence_ipc_tests PRIVATE DISCORD_IPC_TEST_PIPE)
+    add_test(NAME discord_presence_ipc_tests COMMAND discord_presence_ipc_tests)
+endif()
 
 add_executable(no100f_progress_tests "${CMAKE_CURRENT_LIST_DIR}/tests/no100f_progress_tests.cpp")
 target_include_directories(no100f_progress_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/include")
