@@ -1,5 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Diagnostics;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Automation.Peers;
@@ -544,6 +546,23 @@ static class LauncherLayoutTests
         Pump();
         var achievementRows = Descendants(achievements.Page).OfType<AchievementRow>().ToList();
         Check(achievementRows.Count == 20 && achievementRows.All(r => r.Focusable), "Achievement rows are missing or not navigable");
+        using (var template = typeof(LauncherLayoutTests).Assembly.GetManifestResourceStream("recomp-achievements-template")!)
+        using (var json = JsonDocument.Parse(template))
+        using (var catalog = new StreamReader(typeof(MainWindow).Assembly.GetManifestResourceStream("FrightWorks.achievement_catalog")!))
+        {
+            var events = json.RootElement.GetProperty("achievements").EnumerateArray().ToArray();
+            var entries = catalog.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Select(line => Regex.Match(line, "^ACHIEVEMENT\\(\"([^\"]+)\", \"([^\"]+)\", \"[^\"]+\", \"([^\"]+)\"\\)"))
+                .ToArray();
+            Check(events.Length == entries.Length && entries.All(m => m.Success), "Hosted template does not match the catalog");
+            Check(events.Select(e => e.GetProperty("id").GetInt32()).Distinct().Count() == events.Length,
+                  "Hosted achievement IDs are not unique");
+            foreach (var entry in entries)
+                Check(events.Count(e => e.GetProperty("event").GetString() == entry.Groups[1].Value &&
+                                        e.GetProperty("title").GetString() == entry.Groups[2].Value &&
+                                        e.GetProperty("description").GetString() == entry.Groups[3].Value) == 1,
+                      "Hosted achievement differs from the local catalog");
+        }
         Check(achievements.Page.Children[0] is TextBlock note &&
               note.Text == "Achievements are kept locally for this installation, across saves.",
               "Local achievement storage note is not at the top");
@@ -588,6 +607,45 @@ static class LauncherLayoutTests
               "Malformed marker did not report an error");
         Check(snacksRow.Details != null && snacksRow.Details.Contains("Collect every Scooby Snack across the game.") &&
               snacksRow.Details.Contains("could not be read"), "Unavailable achievement lost its unlock description or error");
+        var resetRow = Descendants(achievements.Page).OfType<ActionRow>().Single(r => r.Label == "Reset local achievements");
+        var markerRoot = Path.Combine(game, "UserData", "Achievements");
+        Directory.CreateDirectory(Path.Combine(markerRoot, "unrelated"));
+        try
+        {
+            MainWindow.ResetAchievementMarkers(Path.Combine(game, "UserData"), new[] { "Map", "all-snacks" });
+            Check(false, "Reset accepted a malformed marker");
+        }
+        catch (IOException) { }
+        Check(Directory.Exists(Path.Combine(markerRoot, "Map")), "Reset removed a marker before checking for errors");
+        File.Delete(Path.Combine(markerRoot, "all-snacks"));
+
+        void ResetDialog(string buttonText)
+        {
+            resetRow.Activate();
+            Pump();
+            var dialog = window.OwnedWindows.Single();
+            var text = string.Join(" ", Descendants(dialog).OfType<TextBlock>().Select(t => t.Text));
+            Check(text.Contains("permanently") && text.Contains("cannot be undone") &&
+                  text.Contains("saves") && text.Contains("RecompLauncher"), "Reset confirmation does not explain its consequences");
+            var buttons = Descendants(dialog).OfType<PlankButton>().ToArray();
+            Check(buttons.Select(b => b.Text).SequenceEqual(new[] { "Cancel", "Reset achievements" }),
+                  "Reset confirmation choices");
+            Check(dialog.FocusManager?.GetFocusedElement() == buttons[0], "Reset confirmation did not focus Cancel");
+            var button = buttons.Single(b => b.Text == buttonText);
+            var point = button.TranslatePoint(new Point(button.Bounds.Width / 2, button.Bounds.Height / 2), dialog)!.Value;
+            dialog.MouseMove(point);
+            dialog.MouseDown(point, MouseButton.Left);
+            dialog.MouseUp(point, MouseButton.Left);
+            Pump();
+        }
+        ResetDialog("Cancel");
+        Check(Directory.Exists(Path.Combine(markerRoot, "Map")), "Cancel removed an achievement");
+        ResetDialog("Reset achievements");
+        Check(!Directory.Exists(Path.Combine(markerRoot, "Map")) && Directory.Exists(Path.Combine(markerRoot, "unrelated")),
+              "Reset did not remove only known achievement markers");
+        window.ShowBoard("extras");
+        Pump();
+        Check(ControlAutomationPeer.CreatePeerForElement(mapRow).GetName() == "Map, Locked", "Reset state did not refresh");
         window.CloseBoards();
 
         // ----- Keys (the menu's own, as F10's) and accessibility -----

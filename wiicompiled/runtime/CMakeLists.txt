@@ -64,6 +64,8 @@ set(RECOMP_PROJECT_COMPILE_DEFINITIONS NOMINMAX)
 
 set(CMAKE_CXX_STANDARD 17)
 
+add_subdirectory(third_party/recomp-achievements EXCLUDE_FROM_ALL)
+
 # Declared before the vendored libraries so the third-party block below can
 # branch on it and so cmake/NativePrebuilt.cmake is included after the names it
 # must provide are known.
@@ -562,6 +564,25 @@ add_executable(no100f_achievements_tests "${CMAKE_CURRENT_LIST_DIR}/tests/no100f
 target_include_directories(no100f_achievements_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/include")
 target_compile_features(no100f_achievements_tests PRIVATE cxx_std_17)
 add_test(NAME no100f_achievements_tests COMMAND no100f_achievements_tests "${CMAKE_CURRENT_BINARY_DIR}")
+
+add_executable(no100f_recomp_achievements_tests
+    "${CMAKE_CURRENT_LIST_DIR}/tests/no100f_recomp_achievements_tests.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/no100f_recomp_achievements.cpp")
+target_include_directories(no100f_recomp_achievements_tests PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/tests/recomp_achievement_stubs"
+    "${CMAKE_CURRENT_LIST_DIR}/include"
+    "${CMAKE_CURRENT_LIST_DIR}/third_party/recomp-achievements/include")
+target_compile_features(no100f_recomp_achievements_tests PRIVATE cxx_std_17)
+add_test(NAME no100f_recomp_achievements_tests COMMAND no100f_recomp_achievements_tests)
+
+add_executable(no100f_recomp_channel_tests
+    "${CMAKE_CURRENT_LIST_DIR}/tests/no100f_recomp_channel_tests.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/no100f_recomp_achievements.cpp")
+target_include_directories(no100f_recomp_channel_tests PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/tests/recomp_achievement_stubs"
+    "${CMAKE_CURRENT_LIST_DIR}/include")
+target_compile_features(no100f_recomp_channel_tests PRIVATE cxx_std_17)
+target_link_libraries(no100f_recomp_channel_tests PRIVATE rl_achievements)
 
 add_executable(no100f_achievement_icons_tests
     "${CMAKE_CURRENT_LIST_DIR}/tests/no100f_achievement_icons_tests.cpp"

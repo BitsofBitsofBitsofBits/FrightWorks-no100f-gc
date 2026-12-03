@@ -472,13 +472,17 @@ After changing it:
    ```
 3. In RecompLauncher: Settings > Developers > Developer tools, then "Add a build" on that folder. Its Developer tab checks the file and shows each setting's current choice; set up with your disc, change a setting and check that only those keys changed in `data\UserData\Config.toml`, then Play (the game starts without the FrightWorks launcher).
 
-The game does **not** yet report achievements to RecompLauncher. Its local achievement code exposes
-`SubscribeEvents` for a future integration: register on the game thread before gameplay, and dispatch callbacks
-without throwing. It reports stable catalog IDs, progress observations, boss defeats, whether a local marker was
-created, full save reads and a per-frame callback. A created marker can represent restored save progress, not necessarily a live unlock;
-neither it nor a save read alone establishes ranking eligibility. Each progress observation is reported once until the
-next save read, while boss defeats can recur. No external SDK, protocol, account handling or hosted achievement list
-is included.
+The game reports achievement events through the vendored Recomp Achievements SDK when `RL_SESSION` is available.
+`docs/recomp-achievements-template.json` maps the 20 local IDs to hosted events, but is **not ready for publication**:
+the published SDK list specification does not identify a GameCube console value. The maintainer must confirm the
+accepted value and publish the completed list in the claimed game's developer hub. Without a published matching list,
+RecompLauncher cannot award these achievements.
+
+Existing progress can be sent after a save loads; because the event protocol has no per-event "earlier" flag,
+the game marks that entire session Casual before reporting restored progress. Developer tools likewise make the
+session Casual. Connection failures are logged and local achievements remain available. This integration has not
+been verified in a real RecompLauncher session. On Windows, the fake pipe test is
+`wiicompiled\runtime\tests\recomp_channel_windows.ps1 -Executable <no100f_recomp_channel_tests.exe>`.
 
 ## 5. Dev menu (F8)
 

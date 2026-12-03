@@ -2,6 +2,7 @@
 
 #include "no100f_achievement_notifications.h"
 #include "no100f_achievement_icons.h"
+#include "no100f_recomp_achievements.h"
 #include "memory.h"
 #include "no100f_game_state.h"
 #include "ppc_runtime.h"
@@ -65,7 +66,7 @@ bool Grant(const char* id, ObservationSource source) {
     }
     recorded[index] = true;
     g_events.Observe(index, id, source, created);
-    if (created) {
+    if (created && !no100f_recomp_achievements::QuietToasts()) {
         std::lock_guard<std::mutex> lock(g_notificationMutex);
         g_notifications.Push(index, NowMilliseconds());
     }
@@ -129,6 +130,7 @@ void BossDied(unsigned boss) {
 }
 
 void Update() {
+    no100f_recomp_achievements::Initialize();
     g_events.Frame();
     static std::chrono::steady_clock::time_point next{};
     const auto now = std::chrono::steady_clock::now();
@@ -146,8 +148,11 @@ void Update() {
         !Memory::TryRead32(no100f_game_state::kPlayerControlAddress, control) || control != 1 ||
         !no100f_progress::Latest().valid)
         return;
-    Observe([](uint32_t address, uint32_t& value) { return Memory::TryRead32(address, value); },
-            [](const char* id) { Grant(id, ObservationSource::Progress); });
+    no100f_recomp_achievements::BeginProgressScan();
+    bool saved = true;
+    const bool complete = Observe([](uint32_t address, uint32_t& value) { return Memory::TryRead32(address, value); },
+                                  [&saved](const char* id) { if (!Grant(id, ObservationSource::Progress)) saved = false; });
+    if (complete && saved) no100f_recomp_achievements::EndProgressScan();
 }
 } // namespace no100f_achievements
 

@@ -72,6 +72,7 @@
 #include "netplay_ui.h"
 #include "no100f_light_textures.h"
 #include "no100f_achievement_icons.h"
+#include "no100f_recomp_achievements.h"
 #include "netplay_start.h"
 #include "netplay_session.h"
 #include "frame_input.h"
@@ -1516,6 +1517,9 @@ int RuntimeMain(int argc, char** argv) {
     std::set_terminate(TerminateHandler);
     
     std::string currentEntryLabel;
+    struct AchievementShutdown {
+        ~AchievementShutdown() { no100f_recomp_achievements::Shutdown(); }
+    } achievementShutdown;
 
     try {
         if (argc != 1) {
